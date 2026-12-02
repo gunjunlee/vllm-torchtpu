@@ -34,6 +34,7 @@ from vllm_torchtpu.megakernel.core.runtime.contract import (
     UNSUPPORTED_TPU_CHIP,
     EligibilityResult,
 )
+from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
 
 
 def _without_vllm(exc: ModuleNotFoundError) -> bool:
@@ -191,6 +192,16 @@ def check_spec(
     return None
 
 
+def _model_hooks_registered(runner: Any) -> bool:
+    """Whether the model registered a model adapter or runner hooks
+    (`runner.model_adapter` / `runner.model_hooks`, set in `load_model` before
+    `maybe_create`); without a registration the runner holds the no-op base
+    `ModelHooks`."""
+    return (
+        runner.model_adapter is not None or type(model_hooks(runner)) is not ModelHooks
+    )
+
+
 def check_runner_features(
     runner: RunnerProtocol, features: frozenset[str]
 ) -> EligibilityResult | None:
@@ -198,6 +209,18 @@ def check_runner_features(
     decline (`None` if all are covered). Config only: no collective."""
     v_cfg = runner.vllm_config
     rules: list[tuple[bool, str, str]] = [
+        (
+            not runner.megakernel_forward,
+            "runner_forward_unsupported",
+            f"{type(runner).__name__} runs its own forward, which never reaches "
+            "the megakernel",
+        ),
+        (
+            _model_hooks_registered(runner),
+            "model_adapter_unsupported",
+            "a model adapter (registered model hooks) owns this model's runner "
+            "path: its steps carry model kwargs the megakernel can't consume",
+        ),
         (
             runner.supports_mm_inputs and "multimodal" not in features,
             "multimodal_inputs",
@@ -263,6 +286,13 @@ def check_runner_features(
             v_cfg.model_config.enable_sleep_mode and "sleep_mode" not in features,
             "sleep_mode_unsupported",
             "plugin does not declare sleep mode",
+        ),
+        # --enable-return-routed-experts: the stock MoE layers write the
+        # routed-expert table, and a megakernel step doesn't run them.
+        (
+            v_cfg.aux_output_config.enabled and "routed_experts" not in features,
+            "routed_experts_unsupported",
+            "plugin does not declare routed-expert output",
         ),
     ]
     for bad, code, detail in rules:
