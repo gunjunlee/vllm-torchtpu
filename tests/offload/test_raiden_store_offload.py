@@ -1126,11 +1126,14 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 
     def _make_scheduler(self, manager, num_workers=2):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         sched = object.__new__(TPURaidenOffloadingScheduler)
         sched.config = SimpleNamespace(num_workers=num_workers)
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         return sched
 
     def _stock_meta(self, store_jobs=None, load_jobs=None, jobs_to_flush=None):
@@ -1369,6 +1372,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         class _TestTPURaidenOffloadingScheduler(TPURaidenOffloadingScheduler):
             def __getattr__(self, name):
@@ -1399,6 +1403,8 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched.manager = manager
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         sched._req_status = {}
         sched._jobs = {}
         sched._job_counter = 0
@@ -5566,6 +5572,175 @@ class TestPrepareLoadKeySources(unittest.TestCase):
                 mixed: ((host, 2), (p2p, 1), (disk, 1)),
             },
         )
+
+
+class TestRecallWaitConnectorWiring(unittest.TestCase):
+    """End-to-end real connector/scheduler wiring for opt-in recall telemetry."""
+
+    BLOCK = 16
+
+    def test_real_connector_recall_lifecycle_flag_on_and_off(self):
+        """Drive lookup -> admit -> submit -> poll -> schedule -> stats -> finish."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorBase_V1,
+            SupportsHMA,
+        )
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            TPUMultiConnector,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+            TPURaidenOffloadingScheduler,
+        )
+        from vllm_torchtpu.telemetry.recall_wait import RECALL_TELEMETRY_PARAM_KEY
+
+        class _HmaPdConnector(KVConnectorBase_V1, SupportsHMA):
+            pass
+
+        cases = (
+            # (flag_on, through_multi, use_all_groups)
+            (False, False, False),
+            (True, False, False),
+            (True, False, True),
+            (False, True, False),
+            (True, True, False),
+            (True, True, True),
+        )
+        for flag_on, through_multi, use_all_groups in cases:
+            with (
+                self.subTest(
+                    flag_on=flag_on,
+                    through_multi=through_multi,
+                    use_all_groups=use_all_groups,
+                ),
+                patch.dict(
+                    os.environ,
+                    {"VLLM_TPU_AGENTIC_TELEMETRY": "1" if flag_on else "0"},
+                ),
+            ):
+                store = FakeKVCacheStore()
+                manager = make_manager(store)
+                spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                    manager, block_size=self.BLOCK
+                )
+                offload = object.__new__(TPURaidenOffloadingConnector)
+                offload._kv_cache_config = kv_cache_config
+                offload.connector_scheduler = TPURaidenOffloadingScheduler(
+                    spec, vllm_config, kv_cache_config
+                )
+                offload.connector_worker = None
+                offload.owns_raiden_telemetry_drain = False
+
+                connector = offload
+                if through_multi:
+                    pd_child = MagicMock(spec=_HmaPdConnector)
+                    pd_child.get_num_new_matched_tokens.return_value = (0, False)
+                    pd_child.build_connector_meta.return_value = MagicMock()
+                    pd_child.request_finished.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    pd_child.request_finished_all_groups.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    connector = object.__new__(TPUMultiConnector)
+                    connector._connectors = [pd_child, offload]
+                    connector._requests_to_connector = {}
+                    connector._extra_async_saves = {}
+                    connector._all_support_hma = True
+
+                req = _make_hashed_request(
+                    f"req-{int(flag_on)}-{int(through_multi)}-{int(use_all_groups)}",
+                    2 * self.BLOCK + 1,
+                    self.BLOCK,
+                )
+                connector.on_new_request(req)
+                host_key, disk_key = (
+                    make_offload_key(bh, 0) for bh in req.block_hashes
+                )
+                seed_host_entries(store, host_key)
+                seed_storage_entries(store, disk_key)
+
+                # 1. Lookup + admit (skip get_external_cache_hit_sources to also
+                #    verify tier tokens populate when log_stats=False).
+                ext_tokens, load_async = connector.get_num_new_matched_tokens(req, 0)
+                self.assertEqual(ext_tokens, 2 * self.BLOCK)
+                self.assertTrue(load_async)
+                blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+                connector.update_state_after_alloc(
+                    req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+                )
+
+                # 2. Step 1: submit load job to FakeKVCacheStore.
+                connector.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertTrue(store._loading)
+                self.assertTrue(store._remote_reading)
+                store.complete_load(list(store._loading))
+                store.complete_remote_read(list(store._remote_reading))
+
+                # 3. Step 2: poll finished load job.
+                meta2 = offload.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertIn(req.request_id, meta2.finished_load_jobs.values())
+
+                # 4. Step 3: request is rescheduled -> closes blocked window.
+                sched_out_3 = SchedulerOutput.make_empty()
+                sched_out_3.num_scheduled_tokens = {req.request_id: 1}
+                offload.build_connector_meta(sched_out_3)
+
+                # 5. Drain stats via real get_kv_connector_stats().
+                stats = offload.get_kv_connector_stats()
+                if flag_on:
+                    self.assertIsNotNone(stats)
+                    assert stats is not None
+                    load_samples = stats.data["recall_load_samples"]
+                    blocked_samples = stats.data["recall_blocked_samples"]
+                    self.assertEqual(len(load_samples), 1)
+                    self.assertEqual(load_samples[0][:2], ["disk", "ok"])
+                    self.assertGreaterEqual(load_samples[0][2], 0.0)
+                    self.assertEqual(len(blocked_samples), 1)
+                    self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
+                    self.assertGreaterEqual(blocked_samples[0][2], load_samples[0][2])
+                else:
+                    if stats is not None:
+                        self.assertFalse(stats.data.get("recall_load_samples"))
+                        self.assertFalse(stats.data.get("recall_blocked_samples"))
+
+                # 6. Finish via real request_finished / request_finished_all_groups.
+                if use_all_groups:
+                    delay_free, params = connector.request_finished_all_groups(
+                        req, ([10, 11, 12],)
+                    )
+                else:
+                    delay_free, params = connector.request_finished(req, [10, 11, 12])
+                self.assertIsInstance(delay_free, bool)
+
+                if flag_on:
+                    self.assertIsNotNone(params)
+                    assert params is not None
+                    self.assertIn(RECALL_TELEMETRY_PARAM_KEY, params)
+                    recall = params[RECALL_TELEMETRY_PARAM_KEY]
+                    self.assertEqual(recall["recall_tier"], "disk")
+                    self.assertEqual(recall["recall_outcome"], "ok")
+                    self.assertGreaterEqual(recall["recall_load_ms"], 0.0)
+                    self.assertGreaterEqual(
+                        recall["recall_blocked_ms"], recall["recall_load_ms"]
+                    )
+                    self.assertEqual(recall["dram_tokens"], self.BLOCK)
+                    self.assertEqual(recall["ssd_tokens"], self.BLOCK)
+                    if through_multi:
+                        self.assertTrue(params["do_remote_decode"])
+                        self.assertEqual(params["remote_host"], "10.0.0.9")
+                elif through_multi:
+                    self.assertEqual(
+                        params, {"do_remote_decode": True, "remote_host": "10.0.0.9"}
+                    )
+                else:
+                    self.assertIsNone(params)
 
 
 if __name__ == "__main__":
